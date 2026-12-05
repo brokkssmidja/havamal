@@ -1,5 +1,17 @@
 import { isLearned, localDateKey, migrateCard, newCard, planDay, reviewCard, stanzaOfDay } from "./srs.js";
 import { parseBackup, parseTranslation } from "./import-text.js";
+import {
+  LEARN_STEPS,
+  clampLearnStep,
+  fadeMask,
+  firstStudyLine,
+  gapMask,
+  isLacuna,
+  isStop,
+  letters,
+  nextStudyLine,
+  normWord,
+} from "./learn.js";
 
 const KEY_SETTINGS = "havamal-v1:settings";
 const KEY_CARDS = "havamal-v1:cards";
@@ -30,25 +42,21 @@ const STAGE_NAME = {
   4: "From the theme",
 };
 
-const LEARN_READS = 3;
-
-const LEARN_HINT = "Read the whole stanza three times, then tap Try recalling it.";
+const LEARN_HINTS = [
+  "Read the whole stanza.",
+  "Say the missing words.",
+  "Use the first letters.",
+  "Say this line.",
+];
 
 const STAGE_HINT = {
-  1: "Read the first line, say the rest from memory, then tap Show the answer and rate yourself.",
-  2: "Say the missing words, then tap Show the answer and rate yourself.",
-  3: "Say each word from its first letter, then tap Show the answer and rate yourself.",
-  4: "Say the stanza from its number and theme, then tap Show the answer and rate yourself.",
+  1: "Say the rest from the first line.",
+  2: "Say the missing words.",
+  3: "Use the first letters.",
+  4: "Say it from the number and theme.",
 };
 
-const GRADE_HINT = "Again if you missed it. Hard, Good, or Easy for how well you recalled it.";
-
-const STOP = new Set(
-  `a an the of to and or in on for with his her is are was be as by if nor not but from that this who when than so it he she you thy thou thee
-   och att en ett den det som på av till med är i om för ej du han hon de så än när var sin sitt sina man
-   at en er ok um sem til af né eða ef ek þú á í of þá svá inn þat
-   at en er ok um sem til af ne eda ef ek thu a i of tha sva inn that`.split(/\s+/),
-);
+const GRADE_HINT = "Again, Hard, Good, or Easy.";
 
 const state = {
   data: null,
@@ -60,6 +68,7 @@ const state = {
   importReport: null,
   confirmReset: false,
   confirmBackup: null,
+  speaking: false,
 };
 
 const app = document.querySelector("#app");
@@ -94,7 +103,8 @@ function loadSettings() {
     const next = { ...defaults, ...(raw || {}) };
     if (!LANGS.some((l) => l.id === next.memorize)) next.memorize = "on";
     if (!["en", "sv", "mine"].includes(next.translation)) next.translation = "en";
-    next.dailyNew = clamp(Number(next.dailyNew) || 2, 0, 5);
+    const daily = Number(next.dailyNew);
+    next.dailyNew = clamp(Number.isFinite(daily) ? daily : 2, 0, 5);
     next.lastRead = clamp(Number(next.lastRead) || 1, 1, 164);
     next.theme = next.theme === "light" ? "light" : "dark";
     return next;
@@ -247,6 +257,7 @@ function go(hash) {
 
 function render() {
   const { view, n } = route();
+  if (view !== "practice") stopSpeak();
   if (view === "read") {
     state.settings.lastRead = n;
     saveSettings();
@@ -312,7 +323,7 @@ function viewToday() {
   return `<main class="sheet" tabindex="-1">
     ${langSwitch()}
     <p class="summary">${esc(summary)}</p>
-    <p class="quiet explain">Due: learned in this version, and ready to review. New: not learned in this version yet. A new stanza starts with the full text.</p>
+    <p class="quiet explain">Due: learned, and ready to review. New: not learned yet. A new stanza is shown in full first.</p>
     ${canStart ? `<button class="primary" data-action="begin">Begin</button>` : `<p class="lead">${idle}</p>`}
     ${wait}
     ${held}
@@ -404,6 +415,7 @@ function viewPractice() {
   const lines = textLines(stanza, item.lang);
   const phase = item.learned ? session.phase : "learn";
   if (!item.learned) session.phase = "learn";
+  const step = clampLearnStep(item.learnStep);
   const left = session.items.length - session.index;
   const round = left === 1 ? "1 stanza in this round" : `${left} stanzas in this round`;
   let body;
@@ -411,7 +423,7 @@ function viewPractice() {
     body = `<p class="missing">This stanza has no text in the version you are learning.</p>
       <button class="primary" data-action="skip-missing">Skip</button>`;
   } else if (phase === "learn") {
-    body = learnBlock(stanza, lines, item.lang, session.learnReads || 1);
+    body = learnBlock(stanza, lines, item, step);
   } else if (phase === "prompt") {
     body = `${promptBlock(stanza, lines, stage, item.lang)}
       <button class="primary" data-action="reveal">Show the answer</button>`;
@@ -432,31 +444,94 @@ function viewPractice() {
         </div>
       </div>`;
   }
-  const hint = phase === "learn" ? LEARN_HINT : phase === "prompt" ? STAGE_HINT[stage] : "";
+  const hint = phase === "learn" ? LEARN_HINTS[step] : phase === "prompt" ? STAGE_HINT[stage] : "";
+  const how = phase === "learn"
+    ? `<details class="how"><summary>How this works</summary><p>Read the stanza, then the gaps, then one line at a time. The recall test comes after that.</p></details>`
+    : "";
   return `<main class="sheet" tabindex="-1">
-    <p class="label">${esc(stageLabel(item, phase))}</p>
+    <p class="label">${esc(stageLabel(item, phase, step))}</p>
     <p class="quiet">${round}</p>
     <p class="stanza-num ${phase !== "learn" && stage === 4 ? "" : "small"}">${stanza.n}</p>
     ${phase !== "learn" && stage === 4 ? `<p class="theme">${esc(stanza.theme)}</p>` : ""}
     ${hint ? `<p class="hint">${esc(hint)}</p>` : ""}
     ${body}
+    ${how}
   </main>`;
 }
 
-function stageLabel(item, phase) {
+function stageLabel(item, phase, step) {
   const version = LANGS.find((lang) => lang.id === item.lang)?.short || "";
-  if (phase === "learn") return `${version} · Learn`;
+  if (phase === "learn") {
+    const name = LEARN_STEPS[clampLearnStep(step)].name;
+    return `${version} · Learn ${clampLearnStep(step) + 1} of ${LEARN_STEPS.length} · ${name}`;
+  }
   return `${version} · Stage ${item.stage} of 4 · ${STAGE_NAME[item.stage]}`;
 }
 
-function learnBlock(stanza, lines, lang, reads) {
-  const count = clamp(reads || 1, 1, LEARN_READS);
-  const ready = count >= LEARN_READS;
-  const action = ready ? "start-recall" : "read-again";
-  const label = ready ? "Try recalling it" : "Read it again";
-  return `${poemBlock(lines, langAttr(lang), "full", lang === "en" ? stanza.enGapAfter : null)}
-    <p class="quiet" aria-live="polite">Read ${count} of ${LEARN_READS}</p>
-    <button class="primary" data-action="${action}">${label}</button>`;
+function learnBlock(stanza, lines, item, step) {
+  const lang = item.lang;
+  const gap = lang === "en" ? stanza.enGapAfter : null;
+  const session = state.session;
+  if (step === 0) {
+    const listen = canSpeak()
+      ? `<button data-action="listen">${state.speaking ? "Stop" : "Listen"}</button>`
+      : "";
+    return `${poemBlock(lines, langAttr(lang), "full", gap)}
+      <div class="actions">
+        <button class="primary" data-action="learn-next">Continue</button>
+        ${listen}
+      </div>`;
+  }
+  if (step === 1 || step === 2) {
+    const mode = step === 1 ? "gaps" : "fade";
+    const poem = session.learnRevealed
+      ? poemBlock(lines, langAttr(lang), "full", gap)
+      : poemBlock(lines, langAttr(lang), mode, gap);
+    const buttons = session.learnRevealed
+      ? `<button class="primary" data-action="learn-next">Continue</button>
+         <button data-action="learn-retry">Hide it again</button>`
+      : `<button class="primary" data-action="learn-reveal">Show the stanza</button>`;
+    return `${poem}<div class="actions">${buttons}</div>`;
+  }
+  const index = studyIndex(lines);
+  return `${linePoem(lines, lang, index, session.learnRevealed, gap)}
+    <div class="actions">${lineActions(lines, index, session.learnRevealed)}</div>`;
+}
+
+function studyIndex(lines) {
+  const cursor = Number(state.session?.learnLine) || 0;
+  const start = firstStudyLine(lines);
+  const last = Math.max(lines.length - 1, 0);
+  return Math.min(Math.max(cursor, start), last);
+}
+
+function lineActions(lines, index, revealed) {
+  const current = Math.min(Math.max(index, 0), Math.max(lines.length - 1, 0));
+  const lacuna = isLacuna(lines[current] || "");
+  if (!revealed && !lacuna) {
+    return `<button class="primary" data-action="learn-reveal">Show this line</button>`;
+  }
+  const more = nextStudyLine(lines, current) < lines.length;
+  const again = lacuna ? "" : `<button data-action="learn-retry">Hide it again</button>`;
+  if (more) {
+    return `<button class="primary" data-action="learn-next-line">Next line</button>${again}`;
+  }
+  return `<button class="primary" data-action="start-recall">Recall it</button>${again}`;
+}
+
+function linePoem(lines, lang, index, revealed, gapAfter) {
+  const current = Math.min(Math.max(index, 0), Math.max(lines.length - 1, 0));
+  const parts = [];
+  for (let li = 0; li <= current && li < lines.length; li += 1) {
+    const line = lines[li];
+    const gap = gapAfter != null && li === gapAfter ? " gap" : "";
+    const showFull = li < current || revealed || isLacuna(line);
+    parts.push(`<p class="line${gap}">${showFull ? esc(line) : letterLine(line)}</p>`);
+  }
+  if (nextStudyLine(lines, current) < lines.length) {
+    parts.push(`<p class="rest" aria-hidden="true">· · ·</p>`);
+  }
+  return `<div class="poem" lang="${langAttr(lang)}">${parts.join("")}</div>`;
 }
 
 function viewMore() {
@@ -519,7 +594,7 @@ function viewMore() {
     ${reset}
     <details>
       <summary>How review works</summary>
-      <p>A stanza you have not learned in the selected version is shown in full first. Read it three times, then recall it. Recall has four stages: the first line, missing words, first letters, then the number and theme alone. You grade yourself. Again brings the stanza back in about ten minutes and steps back a stage. Hard waits a little. Good moves to the next stage and spaces the review out. Easy waits longer. Due means you already learned that stanza in this version, and it is time to review it. Norse, Bellows, Brate, and Mine each keep their own schedule.</p>
+      <p>A new stanza is shown in full, then with gaps, then one line at a time. After that, recall has four stages: the first line, missing words, first letters, then the number and theme. Again comes back in about ten minutes. Good and Easy wait longer. A stanza you already know skips the teaching. Each version keeps its own schedule.</p>
     </details>
     <details>
       <summary>About the texts</summary>
@@ -539,15 +614,15 @@ function promptBlock(stanza, lines, stage, lang) {
 }
 
 function poemBlock(lines, lang, mode, gapAfter = null) {
-  const mask = mode === "blanks" ? blankMask(lines) : null;
+  const mask = mode === "blanks" ? blankMask(lines)
+    : mode === "gaps" ? gapMask(lines)
+    : mode === "fade" ? fadeMask(lines)
+    : null;
   const html = lines.map((line, li) => {
     const gap = gapAfter != null && li === gapAfter ? " gap" : "";
-    if (mode === "letters") {
-      return `<p class="line${gap}">${letterLine(line)}</p>`;
-    }
-    if (mode === "blanks") {
-      return `<p class="line${gap}">${blankLine(line, li, mask)}</p>`;
-    }
+    if (mode === "letters") return `<p class="line${gap}">${letterLine(line)}</p>`;
+    if (mode === "fade") return `<p class="line${gap}">${fadeLine(line, li, mask)}</p>`;
+    if (mode === "blanks" || mode === "gaps") return `<p class="line${gap}">${blankLine(line, li, mask)}</p>`;
     return `<p class="line${gap}">${esc(line)}</p>`;
   }).join("");
   return `<div class="poem" lang="${lang}">${html}</div>`;
@@ -560,7 +635,7 @@ function blankMask(lines) {
     line.split(/(\s+)/).forEach((tok, ti) => {
       if (/\s/.test(tok) || !tok) return;
       const word = normWord(tok);
-      if (letters(tok) >= 4 && !STOP.has(word)) tokens.push(`${li}:${ti}`);
+      if (letters(tok) >= 4 && !isStop(word)) tokens.push(`${li}:${ti}`);
     });
   });
   const hide = new Set();
@@ -585,30 +660,50 @@ function letterLine(line) {
   if (isLacuna(line)) return esc(line);
   return line.split(/(\s+)/).map((tok) => {
     if (/\s/.test(tok) || !tok) return esc(tok);
-    let seen = false;
-    const out = [...tok].map((ch) => {
-      if (!/\p{L}/u.test(ch)) return esc(ch);
-      if (!seen) {
-        seen = true;
-        return esc(ch);
-      }
-      return "·";
-    }).join("");
-    return out;
+    return dotted(tok);
+  }).join("");
+}
+
+function fadeLine(line, li, mask) {
+  if (isLacuna(line)) return esc(line);
+  return line.split(/(\s+)/).map((tok, ti) => {
+    if (/\s/.test(tok) || !tok) return esc(tok);
+    if (!mask.has(`${li}:${ti}`)) return esc(tok);
+    return dotted(tok);
+  }).join("");
+}
+
+function dotted(tok) {
+  let seen = false;
+  return [...tok].map((ch) => {
+    if (!/\p{L}/u.test(ch)) return esc(ch);
+    if (!seen) {
+      seen = true;
+      return esc(ch);
+    }
+    return "·";
   }).join("");
 }
 
 function studyItems(plan, lang) {
   const items = [];
-  const push = (n, stage, kind, learned) => {
+  const push = (n, stage, kind, learned, learnStep = 0) => {
     if (!hasText(n, lang)) return;
-    items.push({ lang, n, stage: stage || 1, kind, learned: Boolean(learned), retried: false });
+    items.push({
+      lang,
+      n,
+      stage: stage || 1,
+      kind,
+      learned: Boolean(learned),
+      retried: false,
+      learnStep: learned ? 0 : clampLearnStep(learnStep),
+    });
   };
   plan.learning.forEach((card) => push(card.n, card.stage, "due", true));
   plan.reviews.forEach((card) => push(card.n, card.stage, "due", true));
   plan.started.forEach((card) => push(card.n, card.stage, "new", true));
-  plan.toLearn.forEach((card) => push(card.n, 1, "new", false));
-  plan.brandNew.forEach((n) => push(n, 1, "new", false));
+  plan.toLearn.forEach((card) => push(card.n, 1, "new", false, card.learnStep || 0));
+  plan.brandNew.forEach((n) => push(n, 1, "new", false, 0));
   return items;
 }
 
@@ -635,9 +730,16 @@ function ensureSession() {
     items,
     index: 0,
     phase: first && !first.learned ? "learn" : "prompt",
-    learnReads: 1,
+    learnRevealed: false,
+    learnLine: initialLearnLine(first),
   };
   state.message = items.length ? "" : waitingMessage(plan);
+}
+
+function initialLearnLine(item) {
+  if (!item || item.learned || clampLearnStep(item.learnStep) !== 3) return 0;
+  const lines = textLines(stanzaByNumber(item.n), item.lang) || [];
+  return firstStudyLine(lines);
 }
 
 function waitingMessage(plan) {
@@ -648,7 +750,7 @@ function waitingMessage(plan) {
   return "Nothing is waiting today.";
 }
 
-function completeLearn(item) {
+function saveLearnProgress(item, learnStep) {
   const now = new Date();
   const id = cardId(item.lang, item.n);
   const prev = state.cards[id];
@@ -657,11 +759,44 @@ function completeLearn(item) {
     item.stage = prev.stage || item.stage || 1;
     return;
   }
-  state.cards[id] = {
-    ...(prev || newCard(now, item.lang, item.n)),
+  const base = prev || newCard(now, item.lang, item.n);
+  const next = {
+    ...base,
+    lang: item.lang,
+    n: item.n,
+    learned: false,
+    stage: 1,
+    learnStep,
+    status: "new",
+    interval: 0,
+    reps: 0,
+    dueAt: null,
+    dueOn: base.dueOn || localDateKey(now),
+    introducedOn: base.introducedOn || localDateKey(now),
+  };
+  delete next.taught;
+  state.cards[id] = next;
+  saveCards();
+  item.learnStep = learnStep;
+  item.learned = false;
+}
+
+function completeLearn(item) {
+  const now = new Date();
+  const id = cardId(item.lang, item.n);
+  const prev = state.cards[id];
+  if (prev && isLearned(prev) && (Number(prev.stage) || 1) > 1) {
+    item.learned = true;
+    item.stage = prev.stage;
+    return;
+  }
+  const base = prev || newCard(now, item.lang, item.n);
+  const next = {
+    ...base,
     lang: item.lang,
     n: item.n,
     learned: true,
+    taught: true,
     stage: 1,
     ease: 2.5,
     interval: 0,
@@ -670,11 +805,14 @@ function completeLearn(item) {
     status: "new",
     dueOn: localDateKey(now),
     dueAt: null,
-    introducedOn: localDateKey(now),
+    introducedOn: base.introducedOn || localDateKey(now),
   };
+  delete next.learnStep;
+  state.cards[id] = next;
   saveCards();
   item.learned = true;
   item.stage = 1;
+  item.learnStep = 0;
 }
 
 function onClick(event) {
@@ -686,6 +824,7 @@ function onClick(event) {
   const btn = event.target.closest("[data-action]");
   if (!btn) return;
   const action = btn.dataset.action;
+  if (action !== "listen") stopSpeak();
   if (action === "go") go(btn.dataset.hash);
   else if (action === "memorize") setMemorize(btn.dataset.lang);
   else if (action === "begin") go("#/practice");
@@ -694,18 +833,25 @@ function onClick(event) {
   else if (action === "reveal") {
     state.session.phase = "answer";
     render();
-  } else if (action === "read-again") {
-    const session = state.session;
-    if (!session) return;
-    session.learnReads = Math.min(LEARN_READS, (session.learnReads || 1) + 1);
+  } else if (action === "learn-next") advanceLearn();
+  else if (action === "learn-reveal") {
+    if (!state.session) return;
+    state.session.learnRevealed = true;
     render();
-  } else if (action === "start-recall") {
+  } else if (action === "learn-retry") {
+    if (!state.session) return;
+    state.session.learnRevealed = false;
+    render();
+  } else if (action === "learn-next-line") showNextLine();
+  else if (action === "listen") toggleSpeak();
+  else if (action === "start-recall") {
     const session = state.session;
     if (!session) return;
     const item = session.items[session.index];
     if (!item) return;
     completeLearn(item);
     session.phase = "prompt";
+    session.learnRevealed = false;
     render();
   } else if (action === "skip-missing") advance();
   else if (action === "theme") setTheme(btn.dataset.theme);
@@ -812,6 +958,7 @@ function stepRead(dir) {
 }
 
 function grade(gradeName) {
+  stopSpeak();
   const session = state.session;
   if (!session) return;
   const item = session.items[session.index];
@@ -833,19 +980,113 @@ function grade(gradeName) {
   advance();
 }
 
+function advanceLearn() {
+  const session = state.session;
+  if (!session) return;
+  const item = session.items[session.index];
+  if (!item || item.learned) return;
+  const step = clampLearnStep(item.learnStep);
+  if (step >= LEARN_STEPS.length - 1) return;
+  const next = step + 1;
+  saveLearnProgress(item, next);
+  if (item.learned) {
+    session.phase = "prompt";
+    render();
+    return;
+  }
+  session.learnRevealed = false;
+  const lines = textLines(stanzaByNumber(item.n), item.lang) || [];
+  session.learnLine = next === 3 ? firstStudyLine(lines) : 0;
+  render();
+}
+
+function showNextLine() {
+  const session = state.session;
+  if (!session) return;
+  const item = session.items[session.index];
+  if (!item) return;
+  const lines = textLines(stanzaByNumber(item.n), item.lang) || [];
+  session.learnLine = nextStudyLine(lines, studyIndex(lines));
+  session.learnRevealed = false;
+  render();
+}
+
 function advance() {
   const session = state.session;
   session.index += 1;
-  session.learnReads = 1;
+  session.learnRevealed = false;
   if (session.index < session.items.length) {
     const next = session.items[session.index];
     const card = state.cards[cardId(next.lang, next.n)];
     if (card && next.retried) next.stage = card.stage;
     else if (card && next.learned) next.stage = card.stage || next.stage;
+    if (card && !next.learned) next.learnStep = clampLearnStep(card.learnStep);
     session.phase = next.learned ? "prompt" : "learn";
+    session.learnLine = initialLearnLine(next);
   } else {
     session.phase = "prompt";
     state.message = "That is the round.";
+  }
+  render();
+}
+
+let speakGen = 0;
+
+function canSpeak() {
+  return typeof speechSynthesis !== "undefined" && typeof SpeechSynthesisUtterance === "function";
+}
+
+function speakLang(lang) {
+  if (lang === "sv") return "sv-SE";
+  if (lang === "en") return "en-US";
+  if (lang === "on") return "is-IS";
+  return "";
+}
+
+function stopSpeak() {
+  speakGen += 1;
+  state.speaking = false;
+  try {
+    if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
+  } catch {
+    /* the phone may have no speech engine */
+  }
+}
+
+function toggleSpeak() {
+  const session = state.session;
+  if (!session || !canSpeak()) return;
+  if (state.speaking || speechSynthesis.speaking || speechSynthesis.pending) {
+    stopSpeak();
+    render();
+    return;
+  }
+  const item = session.items[session.index];
+  if (!item) return;
+  const gen = ++speakGen;
+  try {
+    speechSynthesis.cancel();
+  } catch {
+    /* ignore */
+  }
+  const lines = (textLines(stanzaByNumber(item.n), item.lang) || []).filter((line) => !isLacuna(line));
+  const utter = new SpeechSynthesisUtterance(lines.join("\n"));
+  const code = speakLang(item.lang);
+  if (code) utter.lang = code;
+  utter.rate = 0.92;
+  const done = () => {
+    if (gen !== speakGen) return;
+    state.speaking = false;
+    if (route().view === "practice") render();
+  };
+  utter.onend = done;
+  utter.onerror = done;
+  state.speaking = true;
+  try {
+    speechSynthesis.resume();
+    speechSynthesis.speak(utter);
+  } catch {
+    state.speaking = false;
   }
   render();
 }
@@ -986,18 +1227,6 @@ function minutesUntil(ts) {
 
 function cardId(lang, n) {
   return `${lang}:${n}`;
-}
-
-function letters(token) {
-  return [...token].filter((ch) => /\p{L}/u.test(ch)).length;
-}
-
-function normWord(token) {
-  return token.toLowerCase().replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
-}
-
-function isLacuna(line) {
-  return /^[\s.·…]+$/.test(line);
 }
 
 function esc(value) {

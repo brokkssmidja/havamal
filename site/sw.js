@@ -1,9 +1,10 @@
-const CACHE = "havamal-v1-shell-3";
+const CACHE = "havamal-v1-shell-4";
 const FILES = [
   "index.html",
   "styles.css",
   "app.js",
   "srs.js",
+  "learn.js",
   "import-text.js",
   "manifest.webmanifest",
   "data/stanzas.json",

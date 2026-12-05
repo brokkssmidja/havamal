@@ -133,6 +133,57 @@ test("migration keeps a later stage and clears a quiz that never advanced", () =
   assert.equal(migrateCard(cleared), cleared);
 });
 
+test("an old unread intro is taught again, and a finished lesson stays on recall", () => {
+  const unread = migrateCard({
+    lang: "sv", n: 2, stage: 1, ease: 2.5, interval: 0, reps: 0, lapses: 0,
+    learned: true, status: "new", dueOn: "2026-12-05", dueAt: null, introducedOn: "2026-12-05",
+  });
+  assert.equal(unread.learned, false);
+  assert.equal(unread.learnStep, undefined);
+  assert.equal(isLearned(unread), false);
+  assert.equal(unread.introducedOn, "2026-12-05");
+
+  const waiting = migrateCard({
+    lang: "sv", n: 2, stage: 1, ease: 2.5, interval: 0, reps: 0, lapses: 0,
+    learned: true, taught: true, status: "new", dueAt: null, introducedOn: "2026-12-04",
+  });
+  assert.equal(migrateCard(waiting), waiting);
+  assert.equal(waiting.learned, true);
+  assert.equal(waiting.taught, true);
+  assert.equal(isLearned(waiting), true);
+
+  const lapse = migrateCard({
+    lang: "sv", n: 5, stage: 1, learned: true, status: "learning", interval: 0, reps: 0,
+    lapses: 1, dueAt: 50, ease: 2.3,
+  });
+  assert.equal(lapse.learned, true);
+  assert.equal(lapse.status, "learning");
+  assert.equal(lapse.dueAt, 50);
+});
+
+test("an in-progress lesson stays new and comes ahead of one not started", () => {
+  const now = new Date(2026, 5, 1, 9);
+  const cards = {
+    "sv:1": { ...newCard(now, "sv", 1), learnStep: 0 },
+    "sv:4": { ...newCard(now, "sv", 4), learnStep: 2 },
+    "sv:8": { ...newCard(now, "sv", 8), learned: true, taught: true, status: "review", dueOn: "2026-06-01", stage: 3, interval: 6, reps: 2, introducedOn: "2026-05-01" },
+  };
+  assert.equal(isLearned(cards["sv:4"]), false);
+  const kept = migrateCard(cards["sv:4"]);
+  assert.equal(kept.learnStep, 2);
+  assert.equal(kept.learned, false);
+  const plan = planDay({ cards, lang: "sv", dailyNew: 1, now });
+  assert.deepEqual(plan.reviews.map((c) => c.n), [8]);
+  assert.deepEqual(plan.toLearn.map((c) => c.n), [4]);
+  assert.equal(plan.toLearn[0].learnStep, 2);
+  assert.equal(plan.heldBack, 1);
+  const graded = reviewCard({ ...cards["sv:4"], learned: true, stage: 1 }, "good", now);
+  assert.equal(graded.learned, true);
+  assert.equal(graded.taught, true);
+  assert.equal(graded.learnStep, undefined);
+  assert.equal(graded.stage, 2);
+});
+
 test("a learned lapse stays due, and yesterday's unfinished recall still appears", () => {
   const now = new Date(2026, 10, 22, 6, 1);
   const cards = {

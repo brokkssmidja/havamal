@@ -1,12 +1,15 @@
 // Anki-style SM-2 for one reader.
 // A stanza is learned in one version only after the reader has studied it there.
-// Due means learned, and scheduled for today. New means not learned in that version.
+// Teaching (learnStep) happens first. Due means learned, and scheduled for today.
+// New means not learned in that version.
 // Again: back in 10 minutes, one stage easier, ease down.
 // Hard: same stage, interval × 1.2, ease down a little.
 // Good: next stage (until stage 4), interval 1 day, then 6, then × ease.
 // Easy: next stage, a longer interval, ease up a little.
 // Day-based cards store dueOn as YYYY-MM-DD in the local calendar.
 // Learning cards store dueAt as a timestamp.
+
+import { clampLearnStep } from "./learn.js";
 
 const MIN_EASE = 1.3;
 const MAX_EASE = 3;
@@ -59,9 +62,9 @@ export function newCard(now, lang, n) {
   };
 }
 
-// Learned is explicit once the reader finishes the learn step, or once an older
-// card had already advanced past the first recall stage. A stage-1 card from
-// before that step existed was quizzed without being taught, so it is not due.
+// Learned is explicit once teaching is finished, or once an older card had
+// already advanced past the first recall stage. A stage-1 card from before
+// teaching existed was quizzed without being taught, so it is not due.
 export function isLearned(card) {
   if (!card || typeof card !== "object") return false;
   if (card.learned === true) return true;
@@ -69,15 +72,39 @@ export function isLearned(card) {
   return (Number(card.stage) || 1) >= 2;
 }
 
+// Marked learned by the old "read three times" gate, but never graded.
+// Those cards are taught with the gradual steps. A card with taught:true
+// has finished that sequence and is waiting on its recall grade.
+function isUngradedIntro(card) {
+  return (Number(card.stage) || 1) === 1
+    && !(Number(card.reps) || 0)
+    && !(Number(card.interval) || 0)
+    && card.dueAt == null
+    && (card.status === "new" || card.status == null);
+}
+
 export function migrateCard(card) {
   if (!card || typeof card !== "object") return card;
+  if (card.learned === true && card.taught !== true && isUngradedIntro(card)) {
+    const next = normalizeUnlearned(card);
+    delete next.taught;
+    delete next.learnStep;
+    return next;
+  }
   if (card.learned === true) return card;
   if (card.learned === false) {
-    if (isFreshUnlearned(card)) return card;
-    return normalizeUnlearned(card);
+    const next = isFreshUnlearned(card) ? card : normalizeUnlearned(card);
+    return sanitizeLearnStep(next);
   }
   if ((Number(card.stage) || 1) >= 2) return { ...card, learned: true };
-  return normalizeUnlearned(card);
+  return sanitizeLearnStep(normalizeUnlearned(card));
+}
+
+function sanitizeLearnStep(card) {
+  if (!card || card.learnStep == null) return card;
+  const learnStep = clampLearnStep(card.learnStep);
+  if (learnStep === card.learnStep) return card;
+  return { ...card, learnStep };
 }
 
 function isFreshUnlearned(card) {
@@ -110,9 +137,10 @@ export function reviewCard(card, grade, now) {
   const today = localDateKey(now);
 
   if (grade === "again") {
-    return {
+    return dropLearnStep({
       ...card,
       learned: true,
+      taught: true,
       stage: Math.max(1, stage - 1),
       ease: clamp(ease0 - 0.2, MIN_EASE, MAX_EASE),
       interval: 0,
@@ -121,7 +149,7 @@ export function reviewCard(card, grade, now) {
       status: "learning",
       dueOn: today,
       dueAt: now.getTime() + 10 * 60 * 1000,
-    };
+    });
   }
 
   let ease = ease0;
@@ -145,9 +173,10 @@ export function reviewCard(card, grade, now) {
     throw new Error(`Unknown grade: ${grade}`);
   }
 
-  return {
+  return dropLearnStep({
     ...card,
     learned: true,
+    taught: true,
     stage: nextStage,
     ease,
     interval: Math.min(nextInterval, MAX_INTERVAL),
@@ -155,7 +184,14 @@ export function reviewCard(card, grade, now) {
     status: "review",
     dueOn: addDays(today, Math.min(nextInterval, MAX_INTERVAL)),
     dueAt: null,
-  };
+  });
+}
+
+function dropLearnStep(card) {
+  if (card.learnStep == null) return card;
+  const next = { ...card };
+  delete next.learnStep;
+  return next;
 }
 
 export function planDay({ cards, lang, dailyNew, now, stanzaCount = 164 }) {
@@ -188,7 +224,7 @@ export function planDay({ cards, lang, dailyNew, now, stanzaCount = 164 }) {
   learning.sort((a, b) => a.dueAt - b.dueAt || a.n - b.n);
   waiting.sort((a, b) => a.dueAt - b.dueAt || a.n - b.n);
   reviews.sort((a, b) => String(a.dueOn).localeCompare(String(b.dueOn)) || a.n - b.n);
-  fresh.sort((a, b) => a.n - b.n);
+  fresh.sort((a, b) => (Number(b.learnStep) || 0) - (Number(a.learnStep) || 0) || a.n - b.n);
   started.sort((a, b) => a.n - b.n);
 
   const slots = Math.max(0, (Number(dailyNew) || 0) - introduced);
