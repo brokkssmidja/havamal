@@ -127,6 +127,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
   padding: 1.25rem 1.25rem 2rem;
 }
 
+main.sheet:focus {
+  outline: none;
+}
+
 h1, h2, .stanza-num, .day-num, .theme, .poem {
   font-family: "EB Garamond", Palatino, "Palatino Linotype", "Noto Serif", serif;
   font-weight: 480;
@@ -182,6 +186,29 @@ button.label {
 }
 
 .hint { margin-top: 0; }
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  margin-top: 1.15rem;
+}
+
+.actions button { width: 100%; }
+
+details.how {
+  margin: 0.15rem 0 0.7rem;
+}
+
+details.how summary {
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+
+details.how p {
+  margin: 0.35rem 0 0;
+  font-size: 0.98rem;
+}
 
 .poem {
   font-size: 1.45rem;
@@ -333,7 +360,7 @@ button.label {
 }
 
 .sheet:has(.grade-bar) {
-  padding-bottom: 12.5rem;
+  padding-bottom: 17.5rem;
 }
 
 .field, .file {
